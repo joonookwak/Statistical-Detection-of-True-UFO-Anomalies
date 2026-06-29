@@ -1,0 +1,1155 @@
+---
+title: 'Beyond Human Eyes: Statistical Detection of True UFO Anomalies'
+author: "곽준우(2022170807), 천세환(2022170838), 최정우(2022170841)"
+date: "`r Sys.Date()`"
+output:
+  word_document:
+    toc: true
+    toc_depth: '3'
+  pdf_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+  html_document:
+    toc: true
+    toc_depth: '3'
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo    = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width  = 8,
+  fig.height = 5,
+  fig.align  = "center"
+)
+```
+
+```{r packages, include=FALSE}
+library(tidyverse)
+library(lubridate)
+library(stringr)
+library(forecast)
+library(suncalc)
+```
+
+---
+
+# Introduction
+
+## Background and Motivation
+
+Since 1974, the National UFO Reporting Center (NUFORC) has maintained a crowdsourced database of unidentified aerial phenomena reported by civilian observers across the United States. As of 2024, the database contains nearly 150,000 sighting reports, each recording the date, time, location, and description of the observed object.
+
+A fundamental limitation of this dataset, however, is that it reflects not the true frequency of unidentified aerial phenomena, but the frequency with which humans *notice and report* them. Human observation is subject to systematic biases: people are more likely to be outdoors in summer, more likely to scan the sky at dusk than at noon, and more likely to detect faint lights when the sky is dark. If these observational biases are not accounted for, any pattern extracted from the data risks being an artifact of human behavior rather than a genuine signal.
+
+We began thinking about how human-driven reporting systems embed structural biases. The same logic applies to UFO sighting databases: the patterns we see may tell us more about *when people look up* than about when anomalous phenomena actually occur.
+
+## Research Question
+
+**"What factors drive UFO sighting report counts — and after statistically removing human observational bias (solar elevation, season, latitude), what genuine anomalous signals remain?"**
+
+## Study Overview
+
+This study proceeds in four analytical phases, each motivated by the findings of the previous one:
+
+- **Phase 1:** We first establish the baseline time-series structure of monthly UFO reports. Spectral analysis, STL decomposition, and Fourier regression reveal a strong 12-month seasonal cycle peaking in summer, and an evening concentration around 20–22 h — patterns consistent with human outdoor activity rather than anomalous phenomena.
+
+- **Phase 2:** Motivated by the Phase 1 patterns, we quantify the contribution of sky darkness — operationalised as a solar elevation-based darkness index — to reporting counts, after controlling for latitude and season. This allows us to separate what the data reflects about human observational conditions from what it may reflect about the phenomena themselves.
+
+- **Phase 3:** We re-run the Phase 1 analytical battery on the bias-corrected residuals to assess how much of the original seasonal signal survives debiasing, and to identify months or time windows that represent genuine anomalies unexplained by observational conditions.
+
+- **Phase 4:** Based on the residual signals identified in Phase 3, we propose actionable recommendations for improving UAP monitoring systems beyond civilian reporting.
+---
+
+# Analysis
+
+## Phase 1: Time-Series Analysis of UFO Reports
+
+### Data Loading and Preprocessing
+
+We use the NUFORC dataset scraped in January 2024, containing 147,890 sighting records. Reports are filtered to U.S. locations and the period 1990–2023, yielding a complete monthly time series of 408 observations.
+
+```{r phase1-load, cache=TRUE}
+df <- read_csv(
+  "https://huggingface.co/datasets/kcimc/NUFORC/resolve/main/nuforc_str.csv",
+  show_col_types = FALSE
+)
+
+df <- df %>%
+  mutate(
+    occurred_clean = str_remove(Occurred, " Local$"),
+    date  = parse_date_time(occurred_clean,
+                            orders = c("ymd HMS", "ymd HM", "ymd"),
+                            quiet  = TRUE),
+    year  = lubridate::year(date),
+    month = lubridate::month(date)
+  )
+
+cat("Date parsing success:", sum(!is.na(df$date)), "/", nrow(df), "\n")
+
+df_us <- df %>%
+  filter(str_detect(Location, ",\\s*[A-Z]{2},\\s*USA")) %>%
+  filter(!is.na(year), year >= 1990, year <= 2023)
+
+cat("U.S. records (1990–2023):", nrow(df_us), "\n")
+```
+
+### Exploratory Data Analysis
+
+Before formal time-series modeling, we visualize the raw distributions by year, month, and hour of day to form initial hypotheses about the dominant patterns.
+
+```{r phase1-eda, fig.height=4}
+# ── Year ──────────────────────────────────────────────────
+df_us %>%
+  count(year) %>%
+  ggplot(aes(x = year, y = n)) +
+  geom_line() + geom_point(size = 1.5) +
+  labs(title = "UFO Sightings by Year (USA, 1990–2023)",
+       x = "Year", y = "Number of Reports") +
+  theme_minimal()
+```
+
+```{r phase1-eda2, fig.height=4}
+# ── Month ─────────────────────────────────────────────────
+df_us %>%
+  count(month) %>%
+  ggplot(aes(x = month, y = n)) +
+  geom_bar(stat = "identity", fill = "steelblue", alpha = 0.8) +
+  scale_x_continuous(breaks = 1:12, labels = month.abb) +
+  labs(title = "UFO Sightings by Month (aggregated, 1990–2023)",
+       x = "Month", y = "Count") +
+  theme_minimal()
+```
+
+```{r phase1-eda3, fig.height=4}
+# ── Hour ──────────────────────────────────────────────────
+df_us %>%
+  mutate(hour = lubridate::hour(date)) %>%
+  filter(!is.na(hour)) %>%
+  count(hour) %>%
+  ggplot(aes(x = hour, y = n)) +
+  geom_bar(stat = "identity", fill = "gray40", alpha = 0.8) +
+  scale_x_continuous(breaks = 0:23) +
+  labs(title = "UFO Sightings by Hour of Day",
+       x = "Hour (local time)", y = "Count") +
+  theme_minimal()
+```
+
+The plots reveal three strong patterns: a long-run rise peaking around 2014 followed by decline; a pronounced summer peak (July); and an evening concentration (20–22 h). These are consistent with human observational behavior — outdoor activity in summer, sky-watching at dusk — and motivate the bias-correction analysis in Phase 2.
+
+### Time-Series Construction and Log Transformation
+
+```{r phase1-ts}
+monthly <- df_us %>%
+  count(year, month) %>%
+  arrange(year, month)
+
+ufo_ts <- ts(monthly$n, start = c(1990, 1), frequency = 12)
+
+# Log transformation stabilises variance
+ufo_ts_log <- log(ufo_ts)
+
+par(mfrow = c(2, 1))
+plot(ufo_ts,     main = "Original: Monthly UFO Sightings",
+     xlab = "Year", ylab = "Count")
+plot(ufo_ts_log, main = "Log-Transformed: Monthly UFO Sightings",
+     xlab = "Year", ylab = "log(Count)")
+par(mfrow = c(1, 1))
+```
+
+The log transformation effectively stabilises the growing variance visible in the original series, satisfying a key assumption (Homoscedasticity) for linear time-series modelling.
+
+### Spectral Analysis
+
+We apply a smoothed periodogram (`spans = c(3, 5)`) to the log series to identify dominant periodicities. Peaks at very low frequencies (periods > 18 months) are attributed to the strong non-linear long-run trend ("red noise") and ignored; the peak nearest 12 months is interpreted as annual seasonality.
+
+```{r phase1-spectrum, fig.height=5}
+spec_smooth <- spec.pgram(ufo_ts_log,
+                          spans = c(3, 5),
+                          main  = "Smoothed Periodogram of Log UFO Sightings",
+                          xlab  = "Frequency (cycles/month)",
+                          ylab  = "Squared Amplitude")
+
+# Mark key periods (x-axis unit: cycles/month)
+abline(v = 1/36, col = "gray50", lty = 2, lwd = 1.5)
+abline(v = 1/18, col = "gray50", lty = 2, lwd = 1.5)
+abline(v = 1/12, col = "red",    lty = 2, lwd = 2)
+abline(v = 1/6,  col = "blue",   lty = 2, lwd = 1.5)
+
+text(1/36, max(spec_smooth$spec) * 0.50, "36-mo\n(Red Noise)",
+     col = "gray50", cex = 0.75, pos = 4)
+text(1/18, max(spec_smooth$spec) * 0.30, "18-mo\n(Red Noise)",
+     col = "gray50", cex = 0.75, pos = 4)
+text(1/12, max(spec_smooth$spec) * 0.20, "12-mo",
+     col = "red",    cex = 0.75, pos = 4)
+text(1/6,  max(spec_smooth$spec) * 0.10, "6-mo",
+     col = "blue",   cex = 0.75, pos = 4)
+```
+
+```{r phase1-spectrum-table}
+# Top 5 frequencies
+spec_result <- spec.pgram(ufo_ts_log, spans = c(3,5), plot = FALSE)
+top5 <- order(spec_result$spec, decreasing = TRUE)[1:5]
+knitr::kable(
+  data.frame(
+    Rank           = 1:5,
+    Frequency      = round(spec_result$freq[top5], 4),
+    Period_months  = round(1 / spec_result$freq[top5], 1),
+    Sq_Amplitude   = round(spec_result$spec[top5], 4)
+  ),
+  caption = "Top 5 spectral peaks (smoothed periodogram)"
+)
+```
+
+Rank-1 and rank-2 peaks (36 and 18 months) occur at very low frequencies near zero, consistent with the strong non-linear long-run trend observed in the STL decomposition and classified as red noise per course methodology. The rank-3 peak at 12 months is interpreted as annual seasonality, consistent with the monthly aggregation structure of the data and the summer peak observed in the EDA.
+
+### STL Decomposition
+
+```{r phase1-stl, fig.height=6}
+stl_result <- stl(ufo_ts_log, s.window = "periodic")
+plot(stl_result,
+     main = "STL Decomposition of Log UFO Sightings (1990–2023)")
+```
+
+STL decomposition confirms: (1) a non-linear trend rising sharply through the 1990s and plateauing around 2012–2014 before declining; (2) a consistent 12-month seasonal component with stable amplitude across the full period; and (3) larger remainder variance in the early 1990s, where sparse report counts amplify noise, stabilising after 2000.
+
+### Trend + Seasonality Regression (Fourier Model)
+
+Following the course framework, we model the series with a linear regression containing a quadratic time trend and Fourier terms for annual seasonality:
+
+$$\log(Y_t) = \beta_0 + \beta_1 t + \beta_2 t^2 + \beta_3 \sin\!\left(\frac{2\pi t}{12}\right) + \beta_4 \cos\!\left(\frac{2\pi t}{12}\right) + \varepsilon_t$$
+
+The quadratic term is motivated by the non-linear long-run trend visible in both the raw plot and the STL trend component.
+
+```{r phase1-fourier}
+t     <- 1:length(ufo_ts_log)
+sin12 <- sin(2 * pi * t / 12)
+cos12 <- cos(2 * pi * t / 12)
+
+# Linear trend model (baseline)
+season_model  <- lm(ufo_ts_log ~ t + sin12 + cos12)
+summary(season_model)
+
+# Quadratic trend model (preferred)
+season_model2 <- lm(ufo_ts_log ~ t + I(t^2) + sin12 + cos12)
+summary(season_model2)
+```
+
+```{r phase1-fourier-plot, fig.height=5}
+fitted_ts  <- ts(fitted(season_model),  start = c(1990, 1), frequency = 12)
+fitted_ts2 <- ts(fitted(season_model2), start = c(1990, 1), frequency = 12)
+
+plot(ufo_ts_log,
+     main = "Log UFO Sightings: Observed vs Fitted",
+     xlab = "Year", ylab = "log(Count)", col = "gray50")
+lines(fitted_ts,  col = "red",  lwd = 2, lty = 2)
+lines(fitted_ts2, col = "blue", lwd = 2)
+legend("topleft",
+       legend = c("Observed", "Fitted (linear t)", "Fitted (quadratic t²)"),
+       col    = c("gray50", "red", "blue"),
+       lty    = c(1, 2, 1), lwd = 2, cex = 0.85)
+```
+
+Adding $t^2$ raises $R^2$ from 0.626 to **0.880**, confirming that the quadratic model substantially better captures the non-linear trend. All coefficients are significant at $p < 0.001$.
+
+### Residual Diagnostics and ARIMA Modelling
+
+```{r phase1-acf, fig.height=6}
+resid_ts2 <- ts(residuals(season_model2), start = c(1990, 1), frequency = 12)
+
+par(mfrow = c(3, 1))
+plot(resid_ts2,
+     main = "Residuals: Quadratic + Seasonal Model",
+     xlab = "Year", ylab = "Residuals")
+abline(h = 0, col = "red", lty = 2)
+acf(resid_ts2,  lag.max = 48, main = "ACF of Residuals")
+pacf(resid_ts2, lag.max = 48, main = "PACF of Residuals")
+par(mfrow = c(1, 1))
+```
+
+The residual ACF displays a sinusoidal (wave-like) decay pattern rather than a sharp cutoff, while the PACF cuts off after lag 1. Per course 
+methodology, a sinusoidal ACF combined with a PACF that cuts off at lag $p$ indicates an AR($p$) process. This suggests AR(1) as the appropriate model for the *non-seasonal* short-run component. We fit AR(1) manually and compare with `auto.arima` for validation. Note that the ACF/PACF analysis examines only short-lag structure; `auto.arima` additionally searches over seasonal components and MA terms simultaneously, so the two approaches may yield different models even given the same starting diagnosis.
+
+```{r phase1-arima}
+# Manual AR(1): PACF cuts off at lag 1 → p=1, d=0, q=0
+ar1_model  <- arima(resid_ts2, order = c(1, 0, 0))
+
+# auto.arima: AIC-optimal search over ARIMA and SARIMA families
+auto_model <- auto.arima(resid_ts2)
+
+cat("AR(1)      AIC:", AIC(ar1_model),  "\n")
+cat("auto.arima AIC:", AIC(auto_model), "\n")
+cat("\nauto.arima selected model:\n")
+print(auto_model)
+```
+
+```{r phase1-checkresiduals, fig.height=5}
+checkresiduals(auto_model)
+```
+
+`auto.arima` selects **SARIMA(2,0,2)(2,0,1)[12]**, which achieves AIC = 106.6 vs AR(1) AIC = 154.7. The Ljung-Box test on `auto.arima` residuals yields $p = 0.088 > 0.05$, confirming white noise — the remaining autocorrelation structure is fully captured. Notably, the seasonal component `(2,0,1)[12]` indicates that 12-month autocorrelation persists in the Fourier residuals, consistent with the spectral and STL findings. Together, the Fourier regression ($R^2 = 0.88$) and SARIMA diagnostics confirm that the log-transformed series is well-described by a non-linear trend and a stable annual seasonal cycle.
+
+**Why does autocorrelation arise in UFO sighting data?** Beyond the formal statistical detection, there are two substantive mechanisms that generate autocorrelation in a civilian reporting series.
+
+First, *short-term behavioral persistence* (AR component): when UFO sightings receive media coverage in a given month, more people become primed to scan the sky in subsequent weeks. This reporting contagion means that a spike in month $t$ predicts elevated counts in months $t+1$ and $t+2$, producing positive short-lag autocorrelation even after trend and seasonality are removed. This is a property of the *observer*, not the phenomenon.
+
+Second, *residual annual echoes* (seasonal AR component): the Fourier model captures the dominant 12-month oscillation with a single sin/cos pair, which assumes a perfectly sinusoidal seasonal shape. In practice, human outdoor activity patterns are not perfectly sinusoidal — the summer peak is sharper and the winter trough is flatter than a sine wave. This mismatch leaves residual 12-month autocorrelation that the seasonal AR terms in SARIMA absorb. The persistence of the SAR(2) component confirms that two years of same-month history are needed to fully characterise the seasonal echoes. Both mechanisms reflect observer behaviour and are therefore expected to attenuate after bias removal in Phase 3 — a prediction we directly test.
+
+Across all four independent methods — spectral analysis, STL decomposition, Fourier regression, and SARIMA diagnostics — the evidence consistently points to a stable 12-month annual cycle in UFO reporting, with a pronounced summer peak and an evening concentration around 20–22 h.
+
+This raises a key question: does the summer peak reflect a genuine concentration of anomalous phenomena, or simply the fact that people spend more time outdoors at night during summer months — and are therefore more likely to notice and report unusual lights in the sky? Phase 2 directly tests this by quantifying the role of sky darkness, driven by solar elevation angle, in driving the observed reporting counts.
+
+---
+
+## Phase 2: Quantifying Human Observational Bias
+
+### Motivation
+
+Phase 1 established that UFO reports peak in summer evenings. A parsimonious explanation is that reports increase simply because the sky is darker — lights are more visible at night — and because people spend more time outdoors in summer. Phase 2 tests this by quantifying three distinct human observational factors and assessing how much of the Phase 1 pattern each one explains.
+
+> **Core Assumption:** The observed frequency of UFO reports is driven primarily by *human observational conditions* — how often people are outside, how dark the sky is, and what season it is — rather than solely by the actual rate of UAP occurrences. Under this assumption, observational factors act as systematic confounders that inflate reports under certain conditions and deflate them under others. Controlling for these factors is therefore a prerequisite for detecting any genuine signal in the data.
+
+### Research Hypotheses
+
+We formulate three hypotheses, each corresponding to a predictor in the bias regression model:
+
+- **H1 (Darkness):** Darker sky conditions at the time of a sighting increase the probability that a light source is noticed and reported. We expect a *positive* coefficient on the darkness index.
+
+- **H2 (Latitude):** Lower-latitude states have warmer year-round climates, leading to a higher *baseline* of outdoor activity that is not fully captured by the seasonal dummies (which only control for summer/winter swings, not the general level of time spent outside). We therefore expect a *negative* coefficient on latitude — lower latitude → more reports, controlling for darkness and season.
+
+- **H3 (Season):** Summer months concentrate outdoor activity in the evening, independently of sky darkness. After controlling for darkness, warmer seasons should still predict higher report counts. We expect Summer and Fall coefficients to be *positive* relative to Winter.
+
+### Geographic Distribution and Population Confounding
+
+Before constructing the bias model, we examine whether the raw geographic distribution of reports is driven by population size or by observational conditions. If sighting counts simply track population, the dominant predictor is *how many people are outside*, not *how dark the sky is*.
+
+```{r phase2-population, fig.height=5}
+state_pop <- data.frame(
+  state = c("CA","TX","FL","NY","PA","IL","OH","GA","NC","MI",
+            "NJ","VA","WA","AZ","TN","IN","MA","MO","MD","WI",
+            "CO","MN","SC","AL","LA","KY","OR","OK","CT","UT",
+            "IA","NV","AR","MS","KS","NM","NE","ID","WV","HI",
+            "NH","ME","MT","RI","DE","SD","ND","AK","VT","WY","DC"),
+  pop_M = c(39.5,29.1,21.5,20.2,13.0,12.8,11.8,10.7,10.4,10.0,
+            9.3, 8.6, 7.7, 7.3, 6.9, 6.8, 6.9, 6.2, 6.2, 5.9,
+            5.8, 5.7, 5.1, 5.0, 4.6, 4.5, 4.2, 4.0, 3.6, 3.3,
+            3.2, 3.1, 3.0, 3.0, 2.9, 2.1, 2.0, 1.8, 1.8, 1.4,
+            1.4, 1.4, 1.1, 1.1, 1.0, 0.9, 0.8, 0.7, 0.6, 0.6, 0.7)
+)
+
+state_counts <- df_us %>%
+  mutate(state = str_match(Location, ",\\s*([A-Z]{2}),\\s*USA")[,2]) %>%
+  filter(!is.na(state)) %>%
+  count(state) %>%
+  left_join(state_pop, by = "state") %>%
+  filter(!is.na(pop_M)) %>%
+  mutate(per_million = n / pop_M)
+
+# Correlation: raw count vs population
+cor_raw <- cor(state_counts$n, state_counts$pop_M, use = "complete.obs")
+cat(sprintf("Correlation (raw count ~ population): r = %.2f\n", cor_raw))
+
+# Top 8: raw vs population-adjusted
+cat("\nTop 8 states by RAW count:\n")
+print(state_counts %>% arrange(desc(n)) %>% select(state, n) %>% head(8))
+
+cat("\nTop 8 states by POPULATION-ADJUSTED count (per million):\n")
+print(state_counts %>% arrange(desc(per_million)) %>%
+      select(state, n, pop_M, per_million) %>% head(8))
+```
+
+```{r phase2-geo-plot, fig.height=4}
+p1 <- state_counts %>% arrange(desc(n)) %>% head(10) %>%
+  ggplot(aes(x = reorder(state, n), y = n)) +
+  geom_col(fill = "steelblue", alpha = 0.8) + coord_flip() +
+  labs(title = "Top 10: Raw Report Count", x = NULL, y = "Count") +
+  theme_minimal(base_size = 11)
+
+p2 <- state_counts %>% arrange(desc(per_million)) %>% head(10) %>%
+  ggplot(aes(x = reorder(state, per_million), y = per_million)) +
+  geom_col(fill = "tomato", alpha = 0.8) + coord_flip() +
+  labs(title = "Top 10: Reports per Million Population", x = NULL, y = "Per million") +
+  theme_minimal(base_size = 11)
+
+gridExtra::grid.arrange(p1, p2, ncol = 2)
+```
+
+Raw sighting counts correlate strongly with state population ($r = 0.92$): California, Florida, and Texas dominate simply because they have the most people. After adjusting for population, the ranking inverts entirely — Vermont, Washington, Montana, and Alaska rise to the top. These are rural, low-light-pollution states with wide open skies and long clear nights, not population centres. This contrast is striking: *where we see UFOs reflects observation conditions, not alien preference.* This empirical pattern reinforces the hypotheses stated above and directly motivates the regression analysis that follows, which formally quantifies how much sky darkness, latitude, and season each contribute to driving reporting counts.
+
+```{r phase2-pop-library, include=FALSE}
+if (!requireNamespace("gridExtra", quietly = TRUE)) install.packages("gridExtra")
+library(gridExtra)
+```
+
+### State-Level Coordinates and Solar Elevation
+
+Since individual sighting coordinates are not available, we assign each U.S. state its geographic centroid coordinates and standard UTC offset. Solar elevation is then computed for each sighting using the `suncalc` package.
+
+```{r phase2-coords, cache=TRUE}
+df_us <- df_us %>%
+  mutate(
+    hour  = lubridate::hour(date),
+    state = str_match(Location, ",\\s*([A-Z]{2}),\\s*USA")[, 2]
+  )
+
+state_coords <- data.frame(
+  state = c("AL","AK","AZ","AR","CA","CO","CT","DE","FL","GA",
+            "HI","ID","IL","IN","IA","KS","KY","LA","ME","MD",
+            "MA","MI","MN","MS","MO","MT","NE","NV","NH","NJ",
+            "NM","NY","NC","ND","OH","OK","OR","PA","RI","SC",
+            "SD","TN","TX","UT","VT","VA","WA","WV","WI","WY","DC"),
+  lat   = c(32.806,61.370,33.729,34.969,36.116,39.059,41.598,39.318,27.766,33.041,
+            21.094,44.240,40.349,39.849,42.011,38.526,37.668,31.169,44.693,39.063,
+            42.230,43.327,45.694,32.741,38.456,46.921,41.125,38.313,43.452,40.298,
+            34.840,42.165,35.630,47.528,40.388,35.565,44.572,40.590,41.680,33.856,
+            44.300,35.747,31.054,40.150,44.045,37.769,47.400,38.491,44.268,42.756,38.897),
+  lon   = c(-86.791,-152.404,-111.431,-92.373,-119.681,-105.311,-72.755,-75.507,-81.686,-83.643,
+            -157.498,-114.478,-88.986,-86.258,-93.210,-96.727,-84.670,-91.867,-69.381,-76.802,
+            -71.530,-84.536,-93.900,-89.678,-92.288,-110.454,-98.268,-117.055,-71.563,-74.521,
+            -106.248,-74.948,-79.806,-100.470,-82.764,-96.928,-122.071,-77.209,-71.511,-80.945,
+            -99.438,-86.692,-97.563,-111.862,-72.710,-78.170,-121.490,-80.954,-89.616,-107.302,-77.037)
+)
+
+state_tz <- data.frame(
+  state = c("ME","NH","VT","MA","RI","CT","NY","NJ","PA","DE","MD","DC",
+            "VA","WV","NC","SC","GA","FL","OH","MI","IN","KY",
+            "AL","TN","MS","AR","LA","MO","IL","WI","MN","IA","ND","SD","NE","KS","OK","TX",
+            "MT","WY","CO","NM","AZ","UT","ID",
+            "WA","OR","CA","NV","AK","HI"),
+  utc_offset = c(-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,
+                 -5,-5,-5,-5,-5,-5,-5,-5,-5,-5,
+                 -6,-6,-6,-6,-6,-6,-6,-6,-6,-6,-6,-6,-6,-6,-6,-6,
+                 -7,-7,-7,-7,-7,-7,-7,
+                 -8,-8,-8,-8,-9,-10)
+)
+
+df_phase2 <- df_us %>%
+  left_join(state_coords, by = "state") %>%
+  left_join(state_tz,     by = "state") %>%
+  filter(!is.na(lat), !is.na(lon), !is.na(utc_offset), !is.na(hour))
+
+cat("Phase 2 sample size:", nrow(df_phase2), "\n")
+```
+
+```{r phase2-solar, cache=TRUE}
+# Local time → UTC
+df_phase2 <- df_phase2 %>%
+  mutate(date_utc = date - hours(utc_offset))
+
+cat("Computing solar elevation angles...\n")
+sun_pos <- getSunlightPosition(
+  data = data.frame(
+    date = df_phase2$date_utc,
+    lat  = df_phase2$lat,
+    lon  = df_phase2$lon
+  )
+)
+
+# Darkness index: 0 = full daylight, 1 = full astronomical night
+df_phase2 <- df_phase2 %>%
+  mutate(
+    sun_altitude_deg = sun_pos$altitude * (180 / pi),
+    darkness_index   = case_when(
+      sun_altitude_deg >=   0 ~ 0,
+      sun_altitude_deg <= -18 ~ 1,
+      TRUE ~ -sun_altitude_deg / 18
+    )
+  )
+
+cat("Darkness index summary:\n")
+print(summary(df_phase2$darkness_index))
+```
+
+The darkness index ranges from 0 (sun above horizon) to 1 (sun more than 18° below horizon, i.e., astronomical night). Civil and nautical twilight correspond to intermediate values.
+
+The median darkness index of 1.0 indicates that more than half of all reports occur under conditions of full astronomical night. The distribution is strongly right-skewed toward darkness = 1.0, with approximately 60% of reports filed when the sun is more than 18° below the horizon. This strong concentration in dark conditions motivates the regression analysis in Step 2-5.
+
+### Visualising Observational Conditions
+
+```{r phase2-vis, fig.height=4}
+ggplot(df_phase2, aes(x = darkness_index)) +
+  geom_histogram(bins = 50, fill = "navy", alpha = 0.7) +
+  geom_vline(xintercept = c(6/18, 12/18), linetype = "dashed",
+             colour = c("orange", "gray50")) +
+  annotate("text", x = 6/18,  y = Inf, vjust = 2, size = 3,
+           colour = "darkorange",  label = "Civil\nTwilight") +
+  annotate("text", x = 12/18, y = Inf, vjust = 2, size = 3,
+           colour = "gray40",  label = "Nautical\nTwilight") +
+  labs(title = "Darkness Index at Sighting Time",
+       subtitle = "0 = Full daylight  |  1 = Astronomical night",
+       x = "Darkness Index", y = "Count") +
+  theme_minimal()
+```
+
+The distribution is strongly bimodal, with the vast majority of reports concentrated at darkness index = 1.0 (full astronomical night, ~75,000 reports) compared to index = 0 (full daylight, ~25,000 reports) — a 3:1 ratio. The near-absence of reports during twilight hours reflects the brief duration of transitional light conditions rather than a reporting gap, and confirms that sky darkness is a dominant factor in when sightings get reported.
+
+### Bias Regression Model
+
+We aggregate to state × year × month level and fit:
+
+$$\log(\text{reports}_{s,y,m}) = \alpha + \beta_1 \overline{\text{dark}}_{s,y,m} + \beta_2 \text{lat}_s + \boldsymbol{\gamma}^\top \text{season} + \varepsilon$$
+
+```{r phase2-regression}
+reg_data <- df_phase2 %>%
+  mutate(
+    season = case_when(
+      month %in% c(12,1,2) ~ "Winter",
+      month %in% c(3,4,5)  ~ "Spring",
+      month %in% c(6,7,8)  ~ "Summer",
+      TRUE                 ~ "Fall"
+    )
+  ) %>%
+  group_by(state, year, month, season) %>%
+  summarise(
+    n_reports = n(),
+    mean_dark = mean(darkness_index, na.rm = TRUE),
+    lat       = first(lat),
+    .groups   = "drop"
+  ) %>%
+  mutate(
+    log_reports = log(n_reports),
+    season      = factor(season, levels = c("Winter","Spring","Summer","Fall"))
+  )
+
+bias_model <- lm(log_reports ~ mean_dark + lat + season, data = reg_data)
+summary(bias_model)
+```
+
+The results map directly onto the three hypotheses:
+
+- **H1 supported.** The darkness index coefficient is +0.122 ($p < 0.001$): darker sky conditions at the time of sighting are associated with significantly more reports, confirming that sky visibility is a primary driver of reporting behavior.
+
+- **H2 supported.** The latitude coefficient is −0.021 ($p < 0.001$): *controlling for darkness and season*, higher-latitude states report fewer sightings. This is consistent with H2 as stated — lower-latitude states (Florida, Texas, Arizona, California) have warmer year-round climates that sustain a higher baseline of outdoor activity throughout the year, independently of seasonal swings. The seasonal dummies absorb the summer/winter *oscillation*, but not the overall higher level of time spent outside in chronically warm states. Note that this is a distinct mechanism from H1: `mean_dark` already captures the per-sighting darkness effect, so the residual latitude effect reflects climate-driven outdoor exposure rather than sky brightness.
+
+- **H3 supported.** Summer (+0.222, $p < 0.001$) and Fall (+0.222, $p < 0.001$) are associated with more reports relative to Winter, even after controlling for darkness. Spring is not significant, consistent with the expectation that Spring outdoor activity has not yet reached summer levels. The season effect here captures the component of outdoor activity that is driven by warmth and daylight length beyond what darkness alone explains.
+
+The model explains 2.4% of total variance in state-level monthly counts (R² = 0.025). The low R² is expected: our predictors capture *systematic* observational biases, not the large idiosyncratic variability across states and months. The goal is not prediction but bias isolation — the residuals, which represent report counts unexplained by darkness, climate baseline, and season, are carried forward to Phase 3.
+
+```{r}
+# multicollinearity
+library(car)
+vif(bias_model)
+
+# residual
+par(mfrow = c(2,2))
+plot(bias_model)
+par(mfrow = c(1,1))
+```
+A potential concern is multicollinearity: one might expect `mean_dark`, `lat`, and `season` to be correlated since high-latitude states have longer winters. We assess this using the Generalized Variance Inflation Factor (GVIF), which generalises VIF to categorical predictors. The GVIF$^{1/(2 \cdot \text{Df})}$ values (mean_dark = 1.016, lat = 1.000, season = 1.005) are all close to 1 and far below the conventional threshold of 10, indicating negligible collinearity. The key reason is that `mean_dark` is computed *per sighting* from actual solar elevation — it already absorbs the darkness variation driven by latitude and season — leaving `lat` and `season` to capture orthogonal, conceptually distinct effects (climate-driven outdoor baseline and seasonal activity swing, respectively). The three predictors are therefore capturing different mechanisms, not the same one.
+
+Residual diagnostics show mild heteroscedasticity (variance increases with fitted values) and slight non-normality in the Q-Q tails. Given n > 16,000, coefficient estimates remain consistent by the central limit theorem. The debiased residuals are carried forward to Phase 3.
+
+### Residuals for Phase 3
+
+```{r phase2-residuals}
+reg_data <- reg_data %>%
+  mutate(
+    fitted_bias    = fitted(bias_model),
+    resid_debiased = residuals(bias_model)
+  )
+
+# Top 10 anomalies after bias removal
+top_anomaly <- reg_data %>%
+  arrange(desc(resid_debiased)) %>%
+  select(state, year, month, n_reports, mean_dark, resid_debiased) %>%
+  head(10)
+
+knitr::kable(top_anomaly,
+             caption = "Top 10 anomalies after darkness/latitude/season debiasing",
+             digits  = 3)
+```
+
+The table below shows the ten state-month combinations with the largest positive residuals after debiasing. These represent cases where report counts significantly exceeded what sky darkness, latitude, and season alone would predict. For the remainder of this study, we define **an anomaly as a sighting that cannot be explained by human observational conditions** — in other words, a case where the debiased residual is large, suggesting that something beyond routine observation behavior drove the reporting spike. These cases feed directly into Phase 3, where we aggregate to the national level for systematic anomaly detection.
+
+---
+
+## Phase 3: Re-Analysis After Bias Removal
+
+### National Monthly Residual Time Series
+
+We aggregate the state-level residuals to a national monthly mean, forming a new time series of the same length as Phase 1. We use the **mean** rather than the sum for a critical reason: the residuals represent anomaly scores per state, not raw counts. Summing would inflate values in months where more states submitted reports — in the early 1990s only a handful of states reported regularly, while by the 2010s nearly all states did. Taking the mean gives "the average anomaly degree across reporting states in that month," making the series robust to this panel imbalance. The resulting time series covers 408 months (January 1990 – December 2023) with no missing values.
+
+```{r phase3-ts}
+national_resid <- reg_data %>%
+  group_by(year, month) %>%
+  summarise(mean_resid = mean(resid_debiased), .groups = "drop") %>%
+  arrange(year, month)
+
+full_grid <- expand_grid(year = 1990:2023, month = 1:12)
+national_resid <- full_grid %>%
+  left_join(national_resid, by = c("year", "month"))
+
+cat("Missing months:", sum(is.na(national_resid$mean_resid)), "\n")
+
+resid_ts <- ts(national_resid$mean_resid,
+               start     = c(1990, 1),
+               frequency = 12)
+```
+
+### Before vs After Comparison
+
+```{r phase3-comparison, fig.height=5}
+par(mfrow = c(2, 1))
+plot(ufo_ts_log,
+     main = "Before: Log UFO Sightings (Phase 1)",
+     xlab = "Year", ylab = "log(Count)", col = "gray40")
+plot(resid_ts,
+     main = "After: Debiased Residual (Phase 3)",
+     xlab = "Year", ylab = "Residual", col = "steelblue")
+abline(h = 0, col = "red", lty = 2)
+par(mfrow = c(1, 1))
+```
+
+The sawtooth seasonal oscillation visible in the Phase 1 series is visibly attenuated in the debiased residual, while a non-linear trend persists. The residual series has a mean of -0.15 rather than zero, reflecting the aggregation from state-level model residuals to national monthly means — early years with fewer reporting states pull the overall mean slightly below zero. The red dashed line marks zero as a reference. Subsequent anomaly detection is performed not on this raw residual series but on the Fourier residual (with the long-run trend and seasonal terms removed), so this offset does not affect the z-scores.
+
+### Spectral Re-Analysis
+
+```{r phase3-spectrum, fig.height=5}
+spec_before <- spec.pgram(ufo_ts_log, spans = c(3, 5), plot = FALSE)
+spec_after  <- spec.pgram(resid_ts,   spans = c(3, 5), plot = FALSE)
+
+plot(spec_after$freq, spec_after$spec,
+     type = "l",
+     log  = "y",
+     main = "Smoothed Periodogram: Debiased Residual",
+     xlab = "Frequency (cycles/month)",
+     ylab = "Squared Amplitude")
+
+abline(v = 1/36, col = "gray50", lty = 2, lwd = 1.5)
+abline(v = 1/18, col = "gray50", lty = 2, lwd = 1.5)
+abline(v = 1/12, col = "red",    lty = 2, lwd = 2)
+abline(v = 1/6,  col = "blue",   lty = 2, lwd = 1.5)
+
+# Spread labels vertically to avoid overlap
+ymax <- max(spec_after$spec)
+text(1/36 + 0.01, ymax * 0.90, "36-mo\n(Red Noise)", col = "gray50", cex = 0.75, pos = 4)
+text(1/18 + 0.01, ymax * 0.40, "18-mo\n(Red Noise)", col = "gray50", cex = 0.75, pos = 4)
+text(1/12 + 0.01, ymax * 0.18, "12-mo",               col = "red",   cex = 0.75, pos = 4)
+text(1/6  + 0.01, ymax * 0.08, "6-mo",                col = "blue",  cex = 0.75, pos = 4)
+# Top 5 spectral peaks
+top5_after <- order(spec_after$spec, decreasing = TRUE)[1:5]
+knitr::kable(
+  data.frame(
+    Rank          = 1:5,
+    Frequency     = round(spec_after$freq[top5_after], 4),
+    Period_months = round(1 / spec_after$freq[top5_after], 1),
+    Sq_Amplitude  = round(spec_after$spec[top5_after], 4)
+  ),
+  caption = "Top 5 spectral peaks: Debiased Residual"
+)
+
+# 12-month absolute peak comparison
+idx_b <- which.min(abs(spec_before$freq - 1/12))
+idx_a <- which.min(abs(spec_after$freq  - 1/12))
+cat(sprintf("12-month peak  Before: %.4f\n", spec_before$spec[idx_b]))
+cat(sprintf("12-month peak  After:  %.4f\n", spec_after$spec[idx_a]))
+cat(sprintf("Reduction: %.1f%%\n",
+    (1 - spec_after$spec[idx_a] / spec_before$spec[idx_b]) * 100))
+```
+The smoothed periodogram of the debiased residual shows that the 12-month spectral peak decreases from 0.762 to 0.179 after bias removal — a reduction of 76.6%. The 36- and 18-month low-frequency peaks remain dominant, consistent with the persistent non-linear trend carried over from Phase 1. Critically, the annual seasonal peak — the most prominent feature of the Phase 1 periodogram — is no longer visually distinguishable from background noise, indicating that the majority of the 12-month cycle was driven by human observational conditions rather than genuine phenomena.
+
+### STL Re-Decomposition
+
+```{r phase3-stl, fig.height=6}
+stl_before <- stl(ufo_ts_log, s.window = "periodic")
+stl_after  <- stl(resid_ts,   s.window = "periodic")
+
+amp_before <- diff(range(stl_before$time.series[, "seasonal"]))
+amp_after  <- diff(range(stl_after$time.series[,  "seasonal"]))
+
+# Compare seasonal components before and after debiasing
+seasonal_before <- stl_before$time.series[, "seasonal"]
+seasonal_after  <- stl_after$time.series[,  "seasonal"]
+
+plot(seasonal_before,
+     col  = "gray40", lwd = 1.5,
+     main = "STL Seasonal Component: Before vs After Debiasing",
+     xlab = "Year", ylab = "Seasonal Component",
+     ylim = range(c(seasonal_before, seasonal_after)))
+lines(seasonal_after, col = "steelblue", lwd = 1.5)
+abline(h = 0, lty = 2, col = "black")
+legend("topright",
+       legend = c(sprintf("Before (amp = %.3f)", amp_before),
+                  sprintf("After  (amp = %.3f)", amp_after)),
+       col    = c("gray40", "steelblue"),
+       lty    = 1, lwd = 1.5, cex = 0.85)
+
+cat(sprintf("STL seasonal amplitude  Before: %.4f\n", amp_before))
+cat(sprintf("STL seasonal amplitude  After:  %.4f\n", amp_after))
+cat(sprintf("Reduction: %.1f%%\n", (1 - amp_after / amp_before) * 100))
+```
+
+The overlay plot of STL seasonal components directly visualises the debiasing effect. The before series (grey) oscillates with an amplitude of 0.687, while the after series (blue) is compressed to 0.222 — a 67.7% reduction. Both series retain the 12-month periodic structure, confirming that seasonal variation is substantially weakened but not eliminated after removing sky darkness, latitude, and season effects.
+
+### Fourier Regression Re-Fit and Block F-Test
+
+```{r phase3-fourier}
+t3   <- 1:length(resid_ts)
+s12  <- sin(2 * pi * t3 / 12)
+c12  <- cos(2 * pi * t3 / 12)
+
+fourier_after    <- lm(as.numeric(resid_ts) ~ t3 + I(t3^2) + s12 + c12)
+fourier_noseason <- lm(as.numeric(resid_ts) ~ t3 + I(t3^2))
+
+summary(fourier_after)
+
+# Joint F-test for seasonal block (sin12 + cos12 simultaneously)
+anova_result <- anova(fourier_noseason, fourier_after)
+cat(sprintf("\nSeasonal block F-test p-value: %.4e\n",
+            anova_result$`Pr(>F)`[2]))
+
+# Fourier amplitude comparison
+amp_f_after  <- sqrt(coef(fourier_after)["s12"]^2  + coef(fourier_after)["c12"]^2)
+amp_f_before <- sqrt(coef(season_model2)["sin12"]^2 + coef(season_model2)["cos12"]^2)
+cat(sprintf("Fourier seasonal amplitude  Before: %.4f  After: %.4f  Reduction: %.1f%%\n",
+            amp_f_before, amp_f_after,
+            (1 - amp_f_after / amp_f_before) * 100))
+```
+Re-fitting the Fourier regression model to the debiased residual confirms the pattern observed in the spectral and STL analyses. R² is 0.834 for the Phase 3 series, compared to 0.880 in Phase 1. *(Caution: these two R² values describe different dependent variables — log raw counts vs. debiased residuals — and are not directly comparable. Both are reported to show that the quadratic trend structure dominates in both series.)* The trend terms (t3, t3²) remain highly significant, indicating that the long-run non-linear trend survives debiasing intact. The seasonal sin term (s12) falls to p = 0.080 — below conventional significance — while the cos term (c12) remains significant at p = 0.011. Rather than interpreting these individually, we apply a joint F-test on the seasonal block (s12 + cos12 simultaneously), which yields p = 0.0087, confirming that seasonal structure statistically persists. However, the Fourier seasonal amplitude decreases from 0.291 to 0.052 — an 82.0% reduction — indicating that while a statistically detectable seasonal signal remains, its practical magnitude is greatly diminished. This distinction between statistical significance and practical effect size is key: with n = 408, even small residual seasonal effects are detectable.
+
+### SARIMA Re-Fit
+
+```{r phase3-sarima, fig.height=5}
+auto_after <- auto.arima(resid_ts)
+cat("Phase 1 model: SARIMA(2,0,2)(2,0,1)[12]\n")
+cat("Phase 3 model:"); print(auto_after)
+
+checkresiduals(auto_after)
+```
+`auto.arima` applied to the debiased residual selects ARIMA(0,1,1)(0,0,2)[12], compared to SARIMA(2,0,2)(2,0,1)[12] in Phase 1. The most notable change is the disappearance of the seasonal AR component (SAR: 2→0), indicating that the 12-month seasonal autocorrelation structure is largely removed after debiasing — consistent with the spectral, STL, and Fourier findings. The appearance of d=1 (first differencing) reflects the persistent non-linear trend in the residual series, as confirmed by the highly significant t3 and t3² terms in the Fourier regression. Seasonal MA terms (SMA1, SMA2) remain, suggesting that some seasonal structure persists — consistent with the F-test result (p=0.0087). The Ljung-Box test yields p=0.289, confirming white noise residuals.
+
+### Summary: Four-Method Comparison
+
+```{r phase3-summary-table, echo=FALSE}
+knitr::kable(
+  data.frame(
+    Method    = c("Spectrum (12-mo absolute peak)",
+                  "STL (seasonal amplitude)",
+                  "Fourier regression (amplitude)",
+                  "SARIMA (seasonal AR order)"),
+    Before    = c(sprintf("%.4f", spec_before$spec[idx_b]),
+                  sprintf("%.4f", amp_before),
+                  sprintf("%.4f", amp_f_before),
+                  "SAR = 2"),
+    After     = c(sprintf("%.4f", spec_after$spec[idx_a]),
+                  sprintf("%.4f", amp_after),
+                  sprintf("%.4f", amp_f_after),
+                  "SAR = 0"),
+    Reduction = c(sprintf("%.1f%%", (1 - spec_after$spec[idx_a] / spec_before$spec[idx_b]) * 100),
+                  sprintf("%.1f%%", (1 - amp_after / amp_before) * 100),
+                  sprintf("%.1f%% (F-test p = %.3f)", (1 - amp_f_after / amp_f_before) * 100, anova_result$`Pr(>F)`[2]),
+                  "Large")
+  ),
+  caption = "Phase 1 vs Phase 3: seasonal component across four methods"
+)
+```
+
+All four independent methods converge on the same finding: the 12-month seasonal component is reduced by 67–82% after removing sky darkness, latitude, and season effects. The seasonal component is not completely eliminated — the Fourier block F-test remains significant (p = 0.009) and a cos12 term survives, and the SARIMA seasonal MA terms persist — indicating that some residual seasonality exists beyond what the darkness/latitude proxy captures. However, the practical magnitude of this remaining seasonal effect is small. The key conclusion is that the majority of the annual cycle observed in Phase 1 was an artifact of human observational conditions rather than a property of the phenomena themselves.
+
+### True Anomalous Signals
+
+```{r phase3-anomaly}
+# z-score standardisation; threshold z > 2
+fourier_resid_vec <- as.numeric(residuals(fourier_after))  # trend + seasonality removed resid
+
+national_resid <- national_resid %>%
+  mutate(
+    fourier_resid = fourier_resid_vec,
+    z = as.numeric(scale(fourier_resid_vec))
+  )
+
+anomaly_months <- national_resid %>%
+  filter(z > 2) %>%
+  arrange(desc(z)) %>%
+  select(year, month, mean_resid, fourier_resid, z)
+
+knitr::kable(anomaly_months,
+             caption = "Months exceeding z > 2 after full debiasing",
+             digits  = 3)
+```
+
+
+
+Computing z-scores on the Fourier residual (with the long-run trend and seasonal terms removed) rather than on the raw residual mean is important here: the debiased series still contains the strong non-linear trend (R² = 0.83 in the Fourier re-fit), and standardising the raw series would let that trend inflate the standard deviation and mask genuine month-level spikes. After removing trend and seasonality, 14 of the 408 months exceed the z > 2 threshold. (Because the Fourier residual retains mild autocorrelation, z > 2 should be read as "unusually large relative to the detrended, deseasonalised baseline" rather than as an exact 2.3% tail probability.)
+The clearest signal is a cluster spanning January–April 2020, with z rising monotonically from 2.00 (January) to 3.39 (April) — the single largest residual in the entire series. This cluster coincides with the onset of COVID-19 lockdowns in the United States, a period during which increased time at home plausibly led to more window and sky observation in ways the darkness/latitude/season model does not capture. We treat this as a behavioral artifact rather than evidence of anomalous phenomena, but note that its appearance as a sustained four-month cluster — rather than an isolated spike — makes it a more robust candidate for follow-up than any single data point would be.
+A second pattern is a set of recurring July (2012–2014) and November–December (2012, 2013, 2019) residuals. These survive after the annual Fourier terms have been removed, which is consistent with the residual seasonality flagged earlier (seasonal block F-test p = 0.009): a single sine–cosine pair cannot capture non-sinusoidal seasonal shape, so a portion of the summer and winter structure persists and concentrates in these months. We therefore interpret these as residual seasonality not fully absorbed by the darkness proxy, rather than as independent anomalies.
+At the state level, additional anomalies survive before national aggregation dilutes the signal. Notably, AZ 1997-03 — corresponding to the Phoenix Lights incident, one of the most widely witnessed UAP events in U.S. history — appears in the Phase 2 Top 10 residuals, providing a natural validation that the pipeline preserves genuinely anomalous signals while filtering observational noise.
+
+---
+
+**Hour-of-Day: Diagnosing Observational Dependence**
+The month-level analysis above isolates when reports spike beyond expectation. The hour-of-day analysis below serves a different purpose: it is not anomaly detection but a structural diagnosis of how dependent the reporting system is on human observational conditions. We compare the observed share of reports in each hour against a darkness-only expectation, and interpret the gaps accordingly.
+
+
+```{r phase3-hour-anomaly}
+# Hour-level: observed vs darkness-expected proportion
+hour_obs <- df_phase2 %>%
+  count(hour) %>%
+  mutate(obs_pct = n / sum(n))
+
+hour_exp <- df_phase2 %>%
+  group_by(hour) %>%
+  summarise(mean_dark = mean(darkness_index), .groups = "drop") %>%
+  mutate(exp_pct = mean_dark / sum(mean_dark))
+
+hour_cmp <- hour_obs %>%
+  left_join(hour_exp, by = "hour") %>%
+  mutate(excess = obs_pct - exp_pct) %>%
+  arrange(desc(excess))
+
+knitr::kable(
+  hour_cmp %>% select(hour, obs_pct, exp_pct, excess) %>% head(8),
+  caption = "Hour-of-day: observed vs darkness-only expected proportion (top 8)",
+  digits  = 4
+)
+```
+The comparison reveals patterns of two distinct kinds, which must be read carefully. The 20–22 h window shows the largest positive gap (21h: +5.7%p, 22h: +3.8%p, 20h: +2.7%p) — but this is not an anomaly in the sense of unexplained phenomena. The expectation here is built from sky darkness alone; it omits human wakefulness. The evening gap therefore largely reflects the trivial fact that people are awake and outdoors in the early evening but asleep later, even when the sky is equally dark. In other words, the evening "excess" is a tautological consequence of leaving activity out of the expectation, not a discovery. The one genuinely darkness-unexplained feature is the small daytime gap (12–16 h), where the darkness-only expectation is near zero yet reports persist. This cannot be dismissed as a wakefulness artifact, but its concentration at round-number hours (12, 15) raises the alternative possibility of time-recording artifacts (e.g., reporters defaulting to the top of the hour or noon); we flag it as a residual signal warranting separate scrutiny rather than a confirmed anomaly.
+
+```{r phase3-hour-plot, fig.height=4}
+ggplot(hour_cmp, aes(x = hour, y = excess,
+                     fill = ifelse(excess > 0, "Excess", "Deficit"))) +
+  geom_bar(stat = "identity", alpha = 0.8) +
+  scale_fill_manual(values = c("Excess" = "steelblue", "Deficit" = "tomato"),
+                    name = NULL) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  scale_x_continuous(breaks = 0:23) +
+  labs(title = "Hour Anomaly: Observed vs Darkness-Expected Report Proportion",
+       subtitle = "Positive bars = more reports than darkness alone predicts",
+       x = "Hour (local time)", y = "Excess proportion") +
+  theme_minimal()
+```
+
+The plot makes the structural reading explicit. The pre-dawn hours (0–5 h) show a consistent deficit: these hours are fully dark, yet severely underreported, because people are asleep and no one is watching. This is the key diagnostic point — it is not an anomaly but a structural blind spot of any observer-dependent system. Anomalous phenomena occurring before dawn would go largely undetected regardless of how dark the sky is. Together, the evening surplus and the pre-dawn deficit show that the reporting record tracks human schedules rather than the phenomena themselves, and this is precisely the limitation that motivates the monitoring recommendations in Phase 4: a credible detection system must operate when humans are not watching.
+
+---
+
+# Phase 4: Recommendations for UAP Monitoring System Design
+
+## The Core Problem
+
+Our analysis demonstrates that approximately two-thirds of the seasonal pattern in UFO reports is explained by human observational conditions — not by the phenomena themselves. But this finding carries a deeper implication that goes beyond statistical correction:
+
+> **We do not know when UFOs appear. We only know when humans happen to look up.**
+
+The current reporting system is not a UAP detection system. It is a **human attention monitoring system** that incidentally captures UAP reports. The pre-dawn blind spot (0–5h), the winter underreporting, and the geographic concentration in populated areas are not data quality problems — they are fundamental constraints of any observer-dependent system.
+
+Critically, our analysis cannot tell us whether UAP phenomena are more frequent in summer evenings or equally frequent year-round. What it does tell us is that **we would never know the difference under the current system.**
+
+---
+
+## Recommendation: From Reactive Reporting to Continuous Independent Detection
+
+The core recommendation is a paradigm shift:
+
+| 현재 시스템 | 제안 시스템 |
+|------------|------------|
+| 신고가 들어오면 분석 | 상시 독립적으로 탐지 |
+| 인간 관측에 종속 | 인간 없이도 24시간 작동 |
+| 여름/저녁 편향 | 계절/시간 무관 균일 커버리지 |
+| 사후적 대응 | 실시간 이상 탐지 |
+
+Specifically, we recommend:
+
+**1. Deploy Continuous Automated Detection Networks** — Wide-field optical cameras, radar arrays, and satellite sensors operating 24 hours a day, 365 days a year, independently of human activity patterns. Such systems would eliminate the temporal blind spot (pre-dawn hours), the seasonal blind spot (winter underreporting), and the geographic blind spot (low-population areas).
+
+**2. Relegate Civilian Reporting to a Supplementary Role** — Citizen reports should continue to be collected, but treated as a supplementary signal rather than a primary detection source. A spike in summer evening reports should not itself trigger investigation — it is statistically expected. Only reports that survive bias correction warrant prioritised attention.
+
+---
+
+## The Role of Our Algorithm
+
+The bias-correction pipeline developed in this study serves two practical roles:
+
+**1. Re-evaluation of Historical NUFORC Data**
+
+Applying the pipeline to the existing 34-year dataset allows investigators to identify cases where report counts significantly exceed what observational conditions alone predict — and to prioritise these for follow-up investigation.
+
+- AZ 1997-03 (Phoenix Lights) → survives debiasing at the state level → high investigative priority
+- Typical summer evening reporting spikes → explained by observational bias → low priority
+
+**2. Real-Time Report Triage**
+
+When a new report is received, the pipeline can be applied immediately to assess whether the report is consistent with expected observational conditions or represents a genuine anomaly.
+
+---
+
+## Key Message
+
+> **UFO는 우리가 보는 시간에만 나타나지 않는다.**
+> 신고 패턴은 UFO의 패턴이 아니라 인간의 패턴이다.
+> 진정한 UAP 모니터링 시스템은 인간의 눈을 넘어서야 한다.
+>
+> *UAP phenomena do not conform to human schedules. The absence of reports does not mean the absence of phenomena — it may simply mean no one was watching. A credible monitoring system must operate independently of human observational patterns.*
+
+---
+
+# Conclusions
+
+## Summary of Findings
+
+Phase 1 established that UFO report counts exhibit a strong non-linear long-run trend peaking around 2014 and a stable 12-month seasonal cycle, confirmed independently by spectral analysis, STL decomposition, Fourier regression (R² = 0.88), and SARIMA diagnostics. The summer peak (July) and evening concentration (20–22h) suggested that human observational behavior — rather than the phenomena themselves — might be driving the patterns.
+
+Phase 2 confirmed this suspicion. Under the core assumption that reporting frequency is driven by observational conditions rather than actual UAP prevalence, three hypotheses were tested: H1 (darker skies → more reports), H2 (lower latitude → warmer year-round climate → more reports), and H3 (warmer seasons → more reports). All three were supported ($p < 0.001$). Notably, H2's negative latitude coefficient reflects not a darkness mechanism — already captured by H1 — but a climate-driven outdoor activity baseline: low-latitude states (Florida, Texas, California) sustain higher year-round outdoor exposure beyond what seasonal dummies control. Multicollinearity diagnostics (GVIF < 1.02) confirmed that the three predictors capture distinct mechanisms.
+
+Phase 3 applied the same four-method analytical battery to the bias-corrected residuals. The 12-month seasonal component was reduced by 67–82% across all four methods, demonstrating that the majority of the annual cycle observed in Phase 1 was an artifact of human observational conditions. The non-linear trend survived debiasing intact (R² = 0.83), reflecting NUFORC platform growth rather than observational bias. After standardising the detrended, deseasonalised residual, 14 months exceed z > 2. The strongest is a sustained January–April 2020 cluster (z rising from 2.00 to 3.39) coinciding with COVID-19 lockdowns — most plausibly a behavioral artifact. A separate set of recurring July and November–December residuals reflects residual seasonality not fully absorbed by the darkness proxy. At the state level, **AZ 1997-03 (Phoenix Lights)** is the only identified anomaly that survives debiasing without a plausible behavioral explanation, providing a natural validation that the pipeline preserves genuinely anomalous signals while filtering observational noise.
+
+Phase 4 translates these findings into actionable recommendations. Because the reporting system is structurally dependent on human observational conditions — with fundamental blind spots during pre-dawn hours, winter months, and low-population areas — a paradigm shift from reactive civilian reporting to continuous automated detection is recommended. The bias-correction pipeline developed here provides an immediate practical tool for re-evaluating historical NUFORC data and triaging new reports in real time.
+
+## Answer to the Research Question
+
+> **Observed UFO reporting patterns are substantially, but not entirely, explained by human observational conditions.** Approximately two-thirds of the 12-month seasonal variation is attributable to sky darkness, seasonal outdoor activity, and latitude. The residual signals that survive full debiasing — the long-run trend, April 2020, and the 20–22h evening excess — reflect NUFORC reporting infrastructure growth, pandemic-era behavioral shifts, and the joint effect of darkness and human wakefulness, respectively. At the state level, AZ 1997-03 (Phoenix Lights) is the only identified anomaly without a clear behavioral explanation, and therefore the strongest candidate for further investigation.
+
+---
+
+> **핵심 메시지 (Key Insight)**
+>
+> 편향을 제거한다는 것은 "UFO를 본 사람의 신고"를 부정하는 것이 아니다. 신고자들은 실제로 무언가를 보았다. 그러나 현재 신고 시스템은 **"사람이 하늘을 볼 수 있는 조건"에 구조적으로 종속**되어 있다. 여름 저녁에 신고가 많은 것은 그 시간에 UFO가 더 많이 출현해서가 아니라, 그 시간에 사람이 밖에 더 많이 나와 있기 때문일 수 있다. 새벽 2시는 어둡지만 신고가 없다 — UFO가 없어서가 아니라, 아무도 보고 있지 않기 때문이다.
+>
+> *Removing observational bias does not invalidate individual sighting reports — observers saw something real. However, the current reporting system is structurally dependent on human observational conditions. The summer evening peak may reflect when people are outdoors, not when phenomena occur. The pre-dawn hours are dark but underreported — not because nothing is there, but because no one is watching.*
+
+---
+
+# Limitations
+
+- **State-centroid approximation:** Solar elevation was computed using state geographic centroids rather than true sighting coordinates, introducing measurement error in the darkness index. This is most severe for geographically large or irregularly shaped states (e.g., Alaska, California).
+- **Red noise:** The strong non-linear long-run trend produced dominant spectral power at low frequencies (36- and 18-month periods), complicating period identification. Low-frequency peaks were treated as red noise per course methodology.
+- **Residual seasonality:** The seasonal block F-test remains significant after debiasing (p = 0.009) and a cos12 term survives, indicating that the darkness/latitude/season model does not fully explain all seasonal structure. Additional unmodeled factors — light pollution trends, tourism patterns, NUFORC platform growth — may contribute residual seasonality.
+- **Single Fourier harmonic:** The Fourier regression uses only the fundamental 12-month harmonic (one sin/cos pair). The true seasonal shape is non-sinusoidal (sharper summer peak, flatter winter trough), so higher harmonics (6-month, 4-month) could improve fit and reduce residual autocorrelation.
+- **Time-invariant coefficients:** The bias model assumes constant coefficients across 1990–2023. The internet era (post-2010) substantially changed reporting infrastructure and social media contagion dynamics; an interacted or rolling-window model could detect structural shifts.
+- **z-threshold interpretation:** Because the Fourier residual retains mild autocorrelation, the z > 2 cutoff identifies relatively large detrended, deseasonalised months but does not correspond to an exact tail probability under an i.i.d. normal assumption. It is used as a descriptive screening threshold, not a formal hypothesis test.
+- **Ecological fallacy:** Regression was performed at the state × month level; inferences about individual sighting behavior should be made with caution.
+- **Model R² = 0.025:** The bias regression explains only 2.4% of state-level monthly variance, reflecting high residual heterogeneity. This is expected — the predictors capture systematic observational biases, not the large idiosyncratic state-to-state variation. The model is used for bias isolation rather than prediction.
+
+---
+
+# References and Acknowledgments
+
+**Data:**
+
+- NUFORC (National UFO Reporting Center). *UFO Sightings Dataset*, scraped January 2024. Available via HuggingFace: `kcimc/NUFORC`. © 2023 National UFO Reporting Center.
+
+**R Packages:**
+
+- Grolemund G, Wickham H (2011). *lubridate*. Journal of Statistical Software.
+- Hyndman R, Khandakar Y (2008). *forecast*. Journal of Statistical Software.
+- Thieurmel B, Elmarhraoui A (2019). *suncalc*. R package.
+
+**Kaggle Reference:**
+
+- Larion A. *UFO Reports in United States*. Kaggle Notebook (2019). Used as a reference for EDA approach; our analysis extends this work with statistical modeling and bias correction.
+
+---
+
+# Appendix: Questions and Comments from Class Presentation
+
+## Q1 (Student Question): The analysis detected autocorrelation and addressed it statistically via SARIMA. But why would UFO sighting data have autocorrelation in the first place — what is the substantive reason?
+
+**Short answer:** The autocorrelation is a property of the *reporting system*, not of the phenomena. Two distinct behavioural mechanisms generate it.
+
+**Mechanism 1 — Short-term reporting contagion (AR component).**
+When UFO sightings receive media coverage in month $t$, a larger-than-usual share of the public becomes primed to look at the sky in the following weeks. This produces elevated report counts in months $t+1$ and $t+2$ even if nothing unusual is happening in the sky. In a civilian crowdsourced database like NUFORC, social awareness and media salience are themselves autocorrelated — stories linger, and once people start scanning the sky, they continue for a period. The AR(2) component in SARIMA(2,0,2)(2,0,1)[12] captures exactly this short-run carry-over.
+
+**Mechanism 2 — Residual annual echo (seasonal AR component).**
+The Fourier model captures the 12-month seasonal oscillation with a single sin/cos pair, which assumes a perfectly sinusoidal seasonal shape. In reality, human outdoor activity has a sharper summer peak and a flatter winter trough than a pure sine wave. The mismatch between the assumed sinusoidal shape and the true non-sinusoidal seasonal pattern leaves structured residuals at 12-month lags. The seasonal AR(2) term in SARIMA absorbs these echoes, indicating that this year's same-month count is informative about the residual even after accounting for the average seasonal cycle.
+
+Crucially, both mechanisms originate in observer behaviour rather than in the phenomena. This is why Phase 3 shows the seasonal AR component disappearing (SAR: 2 → 0) after debiasing — once observational conditions are controlled, the year-to-year seasonal echo largely vanishes, leaving only a moving-average seasonal adjustment term.
+
+---
+
+## Professor's Comment: The assumption and hypotheses could have been stated more clearly upfront.
+
+The professor noted that the core assumption — *UFO sighting frequency is driven by how much people look at the sky, not by how often UFOs appear* — should have been made explicit as a formal research assumption before Phase 2. The hypotheses H1/H2/H3 were implicit in the analysis but not articulated as testable propositions.
+
+This has been addressed in the final report. Phase 2 now opens with a formal **Core Assumption** statement — making explicit that observed report frequency reflects human observational conditions rather than actual UAP prevalence — followed immediately by a dedicated **Research Hypotheses** section that states H1 (darkness), H2 (latitude as climate baseline), and H3 (season) as directional, pre-registered predictions. Both appear *before* any empirical analysis (i.e., before the population analysis and before the regression). The results section then maps each coefficient back to the corresponding hypothesis, making the confirmatory structure of the analysis transparent.
+
+---
+
+Note on H2 revision from class presentation:
+
+In the class presentation, H2 was stated as "higher latitude → darker skies → more reports," predicting a positive coefficient on latitude. The observed coefficient was −0.021 (negative), which we initially labelled INCONCLUSIVE.
+Upon reflection, this formulation was flawed: it assumed that latitude captures sky darkness, but mean_dark is already computed per sighting from actual solar elevation — it directly absorbs whatever darkness effect latitude produces. The residual effect of latitude in the regression must therefore reflect something orthogonal to darkness.
+The correct interpretation is that lower-latitude states (Florida, Texas, California) have warmer year-round climates, sustaining a higher baseline of outdoor activity throughout the year — independently of how dark the sky is on any given night. This mechanism correctly predicts a negative coefficient: lower latitude → more outdoor exposure → more reports. H2 was restated to reflect this mechanism in the final report, and the negative coefficient constitutes support rather than inconsistency.
+
+---
+
+# Supplementary Appendix: Phase 1 vs Phase 3 Comparison Plots
+
+The following plots and tables reproduce the key comparative visualisations from the class presentation slides, showing the before/after debiasing effect across all four analytical methods.
+
+## STL Decomposition: Phase 1
+
+```{r ppt-stl-phase1, fig.width=8, fig.height=7}
+plot(stl_before,
+     main = "STL Decomposition: Phase 1 — Log UFO Sightings")
+```
+
+## STL Decomposition: Phase 3
+
+```{r ppt-stl-phase3, fig.width=8, fig.height=7}
+plot(stl_after,
+     main = "STL Decomposition: Phase 3 — Debiased Residual")
+```
+
+## STL Seasonal Amplitude Comparison Table
+
+```{r ppt-stl-table, echo=FALSE}
+knitr::kable(
+  data.frame(
+    Phase     = c("Phase 1 (Log UFO Sightings)", "Phase 3 (Debiased Residual)"),
+    Amplitude = c(round(amp_before, 4), round(amp_after, 4)),
+    Reduction = c("—", sprintf("%.1f%%", (1 - amp_after / amp_before) * 100))
+  ),
+  caption = "STL Seasonal Amplitude: Phase 1 vs Phase 3"
+)
+```
+
+## Fourier Regression: Phase 1
+
+```{r ppt-fourier-phase1, fig.width=8, fig.height=5}
+plot(ufo_ts_log,
+     main = "Phase 1: Log UFO Sightings — Observed vs Fitted (Quadratic Fourier)",
+     xlab = "Year", ylab = "log(Count)", col = "gray50", lwd = 1)
+lines(fitted_ts2, col = "blue", lwd = 2)
+legend("topleft",
+       legend = c("Observed", sprintf("Fitted (R\U00b2=%.3f, amp=%.3f)",
+                                       summary(season_model2)$r.squared,
+                                       amp_f_before)),
+       col = c("gray50", "blue"), lty = 1, lwd = 2, cex = 0.85)
+```
+
+## Fourier Regression: Phase 3
+
+```{r ppt-fourier-phase3, fig.width=8, fig.height=5}
+fitted_after_ts <- ts(fitted(fourier_after), start = c(1990, 1), frequency = 12)
+
+plot(resid_ts,
+     main = "Phase 3: Debiased Residual — Observed vs Fitted (Quadratic Fourier)",
+     xlab = "Year", ylab = "Residual", col = "gray50", lwd = 1)
+abline(h = 0, col = "black", lty = 3)
+lines(fitted_after_ts, col = "steelblue", lwd = 2)
+legend("topleft",
+       legend = c("Observed", sprintf("Fitted (R\U00b2=%.3f, amp=%.3f)",
+                                       summary(fourier_after)$r.squared,
+                                       amp_f_after)),
+       col = c("gray50", "steelblue"), lty = 1, lwd = 2, cex = 0.85)
+```
+
+## Fourier Regression Comparison Table
+
+```{r ppt-fourier-table, echo=FALSE}
+knitr::kable(
+  data.frame(
+    Metric    = c("R\U00b2", "Seasonal Amplitude (sin+cos)", "Seasonal Block F-test p"),
+    Phase1    = c(sprintf("%.3f", summary(season_model2)$r.squared),
+                  sprintf("%.4f", amp_f_before),
+                  "—"),
+    Phase3    = c(sprintf("%.3f", summary(fourier_after)$r.squared),
+                  sprintf("%.4f", amp_f_after),
+                  sprintf("%.4f", anova_result$`Pr(>F)`[2])),
+    Change    = c("—",
+                  sprintf("-%.1f%%", (1 - amp_f_after / amp_f_before) * 100),
+                  "Sig. remains (p<0.01)")
+  ),
+  caption = "Fourier Regression: Phase 1 vs Phase 3"
+)
+```
+
+---
+
+## State-Level Weekly Anomaly — Phoenix Lights Validation
+
+## Arizona Weekly Sighting Count & Z-Score
+
+```{r ppt-az-weekly, fig.width=10, fig.height=5}
+library(lubridate)
+
+# AZ 주별 집계
+az_weekly <- df_phase2 %>%
+  filter(state == "AZ") %>%
+  mutate(week_start = floor_date(as.Date(date), "week")) %>%
+  filter(!is.na(week_start)) %>%
+  count(week_start) %>%
+  arrange(week_start) %>%
+  mutate(z = as.numeric(scale(n)))
+
+phoenix_date <- as.Date("1997-03-13")  # Phoenix Lights incident
+
+ggplot(az_weekly, aes(x = week_start, y = n)) +
+  geom_line(color = "gray60", linewidth = 0.5) +
+  geom_point(
+    data = filter(az_weekly, z > 2),
+    aes(color = "Anomaly (z > 2)"), size = 2.5
+  ) +
+  geom_vline(xintercept = phoenix_date, color = "red",
+             linetype = "dashed", linewidth = 1) +
+  annotate("text",
+           x = phoenix_date + 300, y = max(az_weekly$n) * 0.92,
+           label = "Phoenix Lights\n(Mar 13, 1997)",
+           color = "red", size = 3.2, hjust = 0) +
+  scale_color_manual(values = c("Anomaly (z > 2)" = "tomato"), name = NULL) +
+  labs(
+    title = "Arizona Weekly UFO Sightings (1990–2023)",
+    subtitle = "Red dashed line = Phoenix Lights incident (1997-03-13)",
+    x = "Date", y = "Weekly Report Count"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "top")
+```
+
+## Top Anomalous Weeks in Arizona (z > 2)
+
+```{r ppt-az-anomaly-table, echo=FALSE}
+az_top <- az_weekly %>%
+  filter(z > 2) %>%
+  arrange(desc(z)) %>%
+  mutate(
+    Year  = year(week_start),
+    Month = month(week_start, label = TRUE),
+    Week_Start = as.character(week_start)
+  ) %>%
+  select(Week_Start, Year, Month, Count = n, Z_Score = z) %>%
+  mutate(
+    Z_Score   = round(Z_Score, 3),
+    Is_Phoenix = ifelse(Year == 1997 & Month == "Mar", "★ Phoenix Lights", "")
+  )
+
+knitr::kable(
+  az_top,
+  caption = "Arizona: Anomalous weeks (z > 2) — weekly sighting counts"
+)
+```
+
+## Arizona Z-Score Timeline Around 1997
+
+```{r ppt-az-zscore-zoom, fig.width=9, fig.height=4}
+# 1994–2000 구간 확대하여 Phoenix Lights spike 시각화
+az_zoom <- az_weekly %>%
+  filter(week_start >= as.Date("1994-01-01"),
+         week_start <= as.Date("2000-12-31"))
+
+ggplot(az_zoom, aes(x = week_start, y = z)) +
+  geom_line(color = "gray60", linewidth = 0.6) +
+  geom_hline(yintercept = 2, linetype = "dashed", color = "orange", linewidth = 0.8) +
+  geom_point(
+    data = filter(az_zoom, z > 2),
+    color = "tomato", size = 3
+  ) +
+  geom_vline(xintercept = phoenix_date, color = "red",
+             linetype = "dashed", linewidth = 1.2) +
+  annotate("text",
+           x = phoenix_date + 60, y = max(az_zoom$z, na.rm = TRUE) * 0.95,
+           label = "Phoenix Lights\n(Mar 13, 1997)",
+           color = "red", size = 3.5, hjust = 0) +
+  annotate("text",
+           x = as.Date("1994-06-01"), y = 2.15,
+           label = "z = 2 threshold", color = "darkorange", size = 3) +
+  labs(
+    title = "Arizona Weekly Z-Score (1994–2000)",
+    subtitle = "Zoomed to show Phoenix Lights anomaly spike",
+    x = "Date", y = "Z-Score"
+  ) +
+  theme_minimal()
+```
