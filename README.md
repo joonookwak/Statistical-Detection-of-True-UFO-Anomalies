@@ -54,5 +54,5 @@ This project investigates whether the observed patterns in UFO sightings reflect
 
   
 ### 📥 Downloads 
-* [Final Presentation (PPT) - Google Drive]([여기에 복사한 링크 붙여넣기](https://drive.google.com/file/d/1oJuqJ024Y4aBkw2L2cADZWDZg23R3gcp/view?usp=sharing
+* [Final Presentation (PPT) - Google Drive]([Click Here!](https://drive.google.com/file/d/1oJuqJ024Y4aBkw2L2cADZWDZg23R3gcp/view?usp=sharing
 ))
